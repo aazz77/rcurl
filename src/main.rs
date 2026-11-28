@@ -96,6 +96,14 @@ struct Args {
     max_time: u64,
 }
 
+fn normalize_url(raw_url: &str) -> String {
+    if raw_url.contains("://") {
+        raw_url.to_string()
+    } else {
+        format!("http://{raw_url}")
+    }
+}
+
 fn parse_headers(raw_headers: &[String]) -> Result<HeaderMap, String> {
     let mut map = HeaderMap::new();
     for item in raw_headers {
@@ -233,6 +241,7 @@ fn send_with_retry(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let start = Instant::now();
+    let url = normalize_url(&args.url);
 
     let has_body = args.data.is_some() || !args.forms.is_empty();
     let mut method = if args.head && args.method.eq_ignore_ascii_case("GET") {
@@ -270,7 +279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if args.verbose {
-        eprintln!("> {} {}", method, args.url);
+        eprintln!("> {} {}", method, url);
         for (k, v) in &headers {
             eprintln!("> {}: {}", k, v.to_str().unwrap_or("<binary>"));
         }
@@ -279,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut resp = send_with_retry(
         &client,
         &method,
-        &args.url,
+        &url,
         &headers,
         &args.data,
         &args.forms,
