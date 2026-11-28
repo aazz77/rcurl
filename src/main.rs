@@ -3,18 +3,20 @@ use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::blocking::multipart::{Form, Part};
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, redirect::Policy};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RANGE};
+use reqwest::{Method, StatusCode, redirect::Policy};
 use serde_json::Value;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const MAX_PRETTY_JSON_BYTES: u64 = 10 * 1024 * 1024;
+
 #[derive(Parser, Debug)]
-#[command(name = "rcurl", about = "A fuller-featured curl replacement in Rust")]
+#[command(name = "rcurl", about = "A fuller-featured curl replacement in Rust with streaming download")]
 struct Args {
     /// Target URL
     url: String,
@@ -55,6 +57,18 @@ struct Args {
     #[arg(short = 'o', long = "output")]
     output: Option<PathBuf>,
 
+    /// Resume transfer using "-" (with -o), e.g. -C -
+    #[arg(short = 'C', long = "continue-at")]
+    continue_at: Option<String>,
+
+    /// Limit download rate in bytes/sec (supports K, M suffix, e.g. 1M, 512K)
+    #[arg(long = "limit-rate")]
+    limit_rate: Option<String>,
+
+    /// Abort download if received bytes exceed limit (supports K, M suffix, e.g. 100M)
+    #[arg(long = "max-size")]
+    max_size: Option<String>,
+
     /// Follow HTTP redirects
     #[arg(short = 'L', long = "location")]
     location: bool,
@@ -75,7 +89,7 @@ struct Args {
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
 
-    /// Pretty-print JSON response body when writing to stdout
+    /// Pretty-print JSON response body when writing to stdout (<= 10 MiB)
     #[arg(long = "json")]
     json: bool,
 
@@ -102,6 +116,41 @@ fn normalize_url(raw_url: &str) -> String {
     } else {
         format!("http://{raw_url}")
     }
+}
+
+fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty size value".to_string());
+    }
+
+    let (num_part, multiplier) = if let Some(n) = trimmed
+        .strip_suffix('k')
+        .or_else(|| trimmed.strip_suffix('K'))
+    {
+        (n, 1024_u64)
+    } else if let Some(n) = trimmed
+        .strip_suffix('m')
+        .or_else(|| trimmed.strip_suffix('M'))
+    {
+        (n, 1024_u64 * 1024)
+    } else if let Some(n) = trimmed
+        .strip_suffix('g')
+        .or_else(|| trimmed.strip_suffix('G'))
+    {
+        (n, 1024_u64 * 1024 * 1024)
+    } else {
+        (trimmed, 1_u64)
+    };
+
+    let value: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid byte size: {raw}"))?;
+
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("Byte size overflow: {raw}"))
 }
 
 fn parse_headers(raw_headers: &[String]) -> Result<HeaderMap, String> {
@@ -158,10 +207,11 @@ fn build_multipart(raw_forms: &[String]) -> Result<Form, Box<dyn std::error::Err
     Ok(form)
 }
 
-fn create_progress_bar(len: Option<u64>) -> ProgressBar {
+fn create_progress_bar(len: Option<u64>, initial_pos: u64) -> ProgressBar {
     match len {
         Some(total) => {
             let pb = ProgressBar::new(total);
+            pb.set_position(initial_pos.min(total));
             pb.set_style(
                 ProgressStyle::with_template(
                     "{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})",
@@ -173,6 +223,7 @@ fn create_progress_bar(len: Option<u64>) -> ProgressBar {
         }
         None => {
             let pb = ProgressBar::new_spinner();
+            pb.set_position(initial_pos);
             pb.set_style(
                 ProgressStyle::with_template("{spinner:.green} [{elapsed_precise}] {bytes}")
                     .unwrap_or_else(|_| ProgressStyle::default_spinner()),
@@ -238,10 +289,91 @@ fn send_with_retry(
     }
 }
 
+fn stream_copy(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    pb: Option<&ProgressBar>,
+    rate_limit_bps: Option<u64>,
+    max_size_bytes: Option<u64>,
+    already_received: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut buf = [0u8; 8192];
+    let mut total_copied = already_received;
+    let stream_start = Instant::now();
+
+    loop {
+        if let Some(limit) = max_size_bytes {
+            if total_copied >= limit {
+                return Err(format!("Download exceeded max size limit ({limit} bytes)").into());
+            }
+        }
+
+        let to_read = if let Some(limit) = max_size_bytes {
+            let remaining = (limit - total_copied) as usize;
+            buf.len().min(remaining)
+        } else {
+            buf.len()
+        };
+
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+
+        writer.write_all(&buf[..n])?;
+        total_copied += n as u64;
+
+        if let Some(bar) = pb {
+            bar.inc(n as u64);
+        }
+
+        if let Some(bps) = rate_limit_bps {
+            if bps > 0 {
+                let session_bytes = total_copied - already_received;
+                let expected_secs = session_bytes as f64 / bps as f64;
+                let elapsed_secs = stream_start.elapsed().as_secs_f64();
+                if expected_secs > elapsed_secs {
+                    thread::sleep(Duration::from_secs_f64(expected_secs - elapsed_secs));
+                }
+            }
+        }
+    }
+
+    Ok(total_copied)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let start = Instant::now();
     let url = normalize_url(&args.url);
+
+    let rate_limit_bps = match &args.limit_rate {
+        Some(v) => Some(parse_byte_size(v)?),
+        None => None,
+    };
+    let max_size_bytes = match &args.max_size {
+        Some(v) => Some(parse_byte_size(v)?),
+        None => None,
+    };
+
+    let resume_enabled = matches!(args.continue_at.as_deref(), Some("-"));
+    if resume_enabled && args.output.is_none() {
+        return Err("Option -C - requires -o <file>".into());
+    }
+
+    let existing_len = if resume_enabled {
+        if let Some(path) = &args.output {
+            if path.exists() {
+                path.metadata()?.len()
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
 
     let has_body = args.data.is_some() || !args.forms.is_empty();
     let mut method = if args.head && args.method.eq_ignore_ascii_case("GET") {
@@ -278,6 +410,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         headers.insert(AUTHORIZATION, val);
     }
 
+    if existing_len > 0 && !headers.contains_key(RANGE) {
+        let range_val = HeaderValue::from_str(&format!("bytes={existing_len}-"))?;
+        headers.insert(RANGE, range_val);
+    }
+
     if args.verbose {
         eprintln!("> {} {}", method, url);
         for (k, v) in &headers {
@@ -309,53 +446,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(22);
     }
 
-    let content_len = resp.content_length();
-    let mut out: Box<dyn Write> = match &args.output {
-        Some(path) => Box::new(File::create(path)?),
-        None => Box::new(io::stdout().lock()),
-    };
-
-    if args.include || args.head {
-        writeln!(out, "{:?} {}", resp.version(), resp.status())?;
-        for (k, v) in resp.headers() {
-            writeln!(out, "{}: {}", k, v.to_str().unwrap_or("<binary>"))?;
+    let is_partial = resp.status() == StatusCode::PARTIAL_CONTENT;
+    let total_expected_len = resp.content_length().map(|len| {
+        if is_partial {
+            existing_len.saturating_add(len)
+        } else {
+            len
         }
-        writeln!(out)?;
-    }
+    });
 
-    if args.head {
-        out.flush()?;
-        if args.show_time {
-            eprintln!("time_total: {} ms", start.elapsed().as_millis());
-        }
-        return Ok(());
-    }
-
-    let show_bar = args.output.is_some() && !args.silent;
-    if show_bar {
-        let pb = create_progress_bar(content_len);
-        let mut buf = [0u8; 8192];
-        loop {
-            let n = resp.read(&mut buf)?;
-            if n == 0 {
-                break;
+    if let Some(path) = &args.output {
+        if resume_enabled && existing_len > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if !args.silent {
+                eprintln!("File already fully downloaded ({existing_len} bytes).");
             }
-            out.write_all(&buf[..n])?;
-            pb.inc(n as u64);
+            if args.show_time {
+                eprintln!("time_total: {} ms", start.elapsed().as_millis());
+            }
+            return Ok(());
         }
-        pb.finish_and_clear();
-    } else if args.json && args.output.is_none() {
-        let mut raw = String::new();
-        resp.read_to_string(&mut raw)?;
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(val) => writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?,
-            Err(_) => write!(out, "{raw}")?,
-        }
-    } else {
-        io::copy(&mut resp, &mut out)?;
-    }
 
-    out.flush()?;
+        let mut file = if resume_enabled && existing_len > 0 && is_partial {
+            OpenOptions::new().create(true).append(true).open(path)?
+        } else {
+            File::create(path)?
+        };
+
+        let initial_pos = if resume_enabled && is_partial {
+            existing_len
+        } else {
+            0
+        };
+
+        let pb = if !args.silent {
+            Some(create_progress_bar(total_expected_len, initial_pos))
+        } else {
+            None
+        };
+
+        stream_copy(
+            &mut resp,
+            &mut file,
+            pb.as_ref(),
+            rate_limit_bps,
+            max_size_bytes,
+            initial_pos,
+        )?;
+
+        if let Some(bar) = pb {
+            bar.finish_and_clear();
+        }
+        file.flush()?;
+    } else {
+        let mut stdout = io::stdout().lock();
+
+        if args.include || args.head {
+            writeln!(stdout, "{:?} {}", resp.version(), resp.status())?;
+            for (k, v) in resp.headers() {
+                writeln!(stdout, "{}: {}", k, v.to_str().unwrap_or("<binary>"))?;
+            }
+            writeln!(stdout)?;
+        }
+
+        if args.head {
+            stdout.flush()?;
+            if args.show_time {
+                eprintln!("time_total: {} ms", start.elapsed().as_millis());
+            }
+            return Ok(());
+        }
+
+        let can_pretty_json = args.json
+            && resp
+                .content_length()
+                .map(|len| len <= MAX_PRETTY_JSON_BYTES)
+                .unwrap_or(true);
+
+        if can_pretty_json {
+            let mut raw = String::new();
+            resp.read_to_string(&mut raw)?;
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(val) => writeln!(stdout, "{}", serde_json::to_string_pretty(&val)?)?,
+                Err(_) => write!(stdout, "{raw}")?,
+            }
+        } else {
+            stream_copy(
+                &mut resp,
+                &mut stdout,
+                None,
+                rate_limit_bps,
+                max_size_bytes,
+                0,
+            )?;
+        }
+
+        stdout.flush()?;
+    }
 
     if args.show_time {
         eprintln!("time_total: {} ms", start.elapsed().as_millis());
