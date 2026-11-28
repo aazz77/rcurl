@@ -2,14 +2,16 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::blocking::multipart::{Form, Part};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, redirect::Policy};
+use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(name = "rcurl", about = "A fuller-featured curl replacement in Rust")]
@@ -20,6 +22,10 @@ struct Args {
     /// HTTP method (GET, POST, PUT, DELETE, PATCH, HEAD...)
     #[arg(short = 'X', long = "request", default_value = "GET")]
     method: String,
+
+    /// Fetch headers only (uses HEAD unless -X is specified)
+    #[arg(short = 'I', long = "head")]
+    head: bool,
 
     /// Custom header, e.g. -H "Content-Type: application/json"
     #[arg(short = 'H', long = "header")]
@@ -53,6 +59,10 @@ struct Args {
     #[arg(short = 'L', long = "location")]
     location: bool,
 
+    /// Fail silently (no body) on HTTP errors (status >= 400)
+    #[arg(short = 'f', long = "fail")]
+    fail: bool,
+
     /// Allow insecure server connections when using SSL/TLS
     #[arg(short = 'k', long = "insecure")]
     insecure: bool,
@@ -64,6 +74,22 @@ struct Args {
     /// Verbose mode (print request/response debug info to stderr)
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
+
+    /// Pretty-print JSON response body when writing to stdout
+    #[arg(long = "json")]
+    json: bool,
+
+    /// Print total elapsed time in ms to stderr
+    #[arg(long = "time")]
+    show_time: bool,
+
+    /// Retry count on network error or 5xx response
+    #[arg(long = "retry", default_value_t = 0)]
+    retry: u32,
+
+    /// Delay in seconds between retries
+    #[arg(long = "retry-delay", default_value_t = 1)]
+    retry_delay: u64,
 
     /// Maximum time in seconds for the whole request
     #[arg(long = "max-time", default_value_t = 30)]
@@ -148,12 +174,74 @@ fn create_progress_bar(len: Option<u64>) -> ProgressBar {
     }
 }
 
+fn send_with_retry(
+    client: &Client,
+    method: &Method,
+    url: &str,
+    headers: &HeaderMap,
+    raw_data: &Option<String>,
+    raw_forms: &[String],
+    max_retries: u32,
+    retry_delay_secs: u64,
+    verbose: bool,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let mut attempt = 0u32;
+    loop {
+        let mut req = client.request(method.clone(), url).headers(headers.clone());
+        if !raw_forms.is_empty() {
+            req = req.multipart(build_multipart(raw_forms)?);
+        } else if let Some(data_str) = raw_data {
+            req = req.body(load_body(data_str)?);
+        }
+
+        match req.send() {
+            Ok(resp) => {
+                if resp.status().is_server_error() && attempt < max_retries {
+                    attempt += 1;
+                    if verbose {
+                        eprintln!(
+                            "* Server returned {}, retrying ({}/{}) in {}s...",
+                            resp.status(),
+                            attempt,
+                            max_retries,
+                            retry_delay_secs
+                        );
+                    }
+                    thread::sleep(Duration::from_secs(retry_delay_secs));
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                if attempt < max_retries {
+                    attempt += 1;
+                    if verbose {
+                        eprintln!(
+                            "* Request failed ({err}), retrying ({}/{}) in {}s...",
+                            attempt, max_retries, retry_delay_secs
+                        );
+                    }
+                    thread::sleep(Duration::from_secs(retry_delay_secs));
+                    continue;
+                }
+                return Err(Box::new(err));
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let start = Instant::now();
 
     let has_body = args.data.is_some() || !args.forms.is_empty();
-    let mut method = Method::from_str(&args.method.to_uppercase())?;
-    if has_body && args.method.eq_ignore_ascii_case("GET") {
+    let mut method = if args.head && args.method.eq_ignore_ascii_case("GET") {
+        Method::HEAD
+    } else {
+        Method::from_str(&args.method.to_uppercase())?
+    };
+
+    if has_body && args.method.eq_ignore_ascii_case("GET") && !args.head {
         method = Method::POST;
     }
 
@@ -188,14 +276,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut req = client.request(method, &args.url).headers(headers);
-    if !args.forms.is_empty() {
-        req = req.multipart(build_multipart(&args.forms)?);
-    } else if let Some(raw_data) = &args.data {
-        req = req.body(load_body(raw_data)?);
-    }
-
-    let mut resp = req.send()?;
+    let mut resp = send_with_retry(
+        &client,
+        &method,
+        &args.url,
+        &headers,
+        &args.data,
+        &args.forms,
+        args.retry,
+        args.retry_delay,
+        args.verbose,
+    )?;
 
     if args.verbose {
         eprintln!("< {:?} {}", resp.version(), resp.status());
@@ -204,18 +295,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if args.fail && resp.status().as_u16() >= 400 {
+        eprintln!("rcurl: The requested URL returned error: {}", resp.status());
+        std::process::exit(22);
+    }
+
     let content_len = resp.content_length();
     let mut out: Box<dyn Write> = match &args.output {
         Some(path) => Box::new(File::create(path)?),
         None => Box::new(io::stdout().lock()),
     };
 
-    if args.include {
+    if args.include || args.head {
         writeln!(out, "{:?} {}", resp.version(), resp.status())?;
         for (k, v) in resp.headers() {
             writeln!(out, "{}: {}", k, v.to_str().unwrap_or("<binary>"))?;
         }
         writeln!(out)?;
+    }
+
+    if args.head {
+        out.flush()?;
+        if args.show_time {
+            eprintln!("time_total: {} ms", start.elapsed().as_millis());
+        }
+        return Ok(());
     }
 
     let show_bar = args.output.is_some() && !args.silent;
@@ -231,10 +335,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pb.inc(n as u64);
         }
         pb.finish_and_clear();
+    } else if args.json && args.output.is_none() {
+        let mut raw = String::new();
+        resp.read_to_string(&mut raw)?;
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(val) => writeln!(out, "{}", serde_json::to_string_pretty(&val)?)?,
+            Err(_) => write!(out, "{raw}")?,
+        }
     } else {
         io::copy(&mut resp, &mut out)?;
     }
 
     out.flush()?;
+
+    if args.show_time {
+        eprintln!("time_total: {} ms", start.elapsed().as_millis());
+    }
+
     Ok(())
 }
